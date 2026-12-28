@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Escáner de perfumes</title>
+<meta name="claude:search" content="Escáner de códigos de barras de perfumes con catálogo propio. Permite leer o escribir un código, guardar precios, calcular ganancia y margen, e importar o exportar CSV y JSON.">
+<style>
+:root{--f:#F6F4F1;--c:#fff;--t:#1C1A19;--s:#77716B;--a:#2F2A55;--sa:#fff;--b:#E2DDD6;--ok:#1F7A4D;--mal:#B3372F}
+@media(prefers-color-scheme:dark){:root{--f:#161514;--c:#222120;--t:#F1EEEA;--s:#A39D96;--a:#B9B1EE;--sa:#161514;--b:#3A3734;--ok:#5FD099;--mal:#F08078}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--f);color:var(--t);font:16px/1.4 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:16px;display:flex;flex-direction:column;gap:12px}
+h1{font-size:22px;margin:0}
+nav{display:flex;gap:8px}nav button{flex:1}
+section{display:flex;flex-direction:column;gap:10px}
+button,.btn{font:600 16px system-ui,sans-serif;padding:13px;border-radius:10px;border:1px solid var(--a);background:var(--a);color:var(--sa);text-align:center;text-decoration:none;cursor:pointer}
+.sec{background:transparent;color:var(--a)}
+label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--s)}
+input{font-size:16px;padding:12px;border-radius:10px;border:1px solid var(--b);background:var(--c);color:var(--t);width:100%}
+.card{background:var(--c);border:1px solid var(--b);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:8px;text-align:left;color:var(--t);font-weight:400}
+.fila{display:flex;justify-content:space-between;gap:12px}.s{color:var(--s);font-size:13px}
+video{width:100%;aspect-ratio:4/3;object-fit:cover;background:#000;border-radius:12px}
+#msg{min-height:1.4em;font-weight:600}
+input[type=file]{display:none}
+</style></head><body><main>
+<h1>Escáner de perfumes</h1>
+<div class="s" id="estado">Conectando con tu catálogo…</div>
+<nav><button id="tabE">Escáner</button><button id="tabC" class="sec">Catálogo</button></nav>
+<div id="msg" role="status"></div>
+<section id="vE">
+  <video id="video" playsinline muted hidden></video>
+  <button id="camara">Encender cámara</button>
+  <button id="luz" class="sec" hidden>Linterna</button>
+  <label class="btn sec" style="font-size:16px;color:var(--a)">Sacar foto del código<input id="foto" type="file" accept="image/*" capture="environment"></label>
+  <label>O escribí el código<input id="manual" inputmode="numeric" maxlength="17"></label>
+  <button id="buscar">Buscar código</button>
+</section>
+<section id="vR" hidden></section>
+<section id="vF" hidden>
+  <h1 id="fTitulo"></h1><div class="s" id="fEan"></div><div id="fLinks" style="display:flex;flex-direction:column;gap:8px"></div>
+  <label>Marca<input id="marca"></label>
+  <label>Nombre *<input id="nombre"></label>
+  <label>ml<input id="ml" inputmode="decimal"></label>
+  <label>Costo ($)<input id="costo" inputmode="decimal"></label>
+  <label>Precio de venta ($)<input id="precio_venta" inputmode="decimal"></label>
+  <label>Precio de referencia ($)<input id="precio_referencia" inputmode="decimal"></label>
+  <label>Link a la ficha (opcional)<input id="url_busqueda" inputmode="url" autocapitalize="none"></label>
+  <button id="guardar">Guardar</button><button id="cancelar" class="sec">Cancelar</button><button id="borrar" class="sec" hidden>Borrar producto</button>
+</section>
+<section id="vC" hidden>
+  <label><span id="total"></span><input id="q" placeholder="Buscar por código, marca o nombre"></label>
+  <label class="btn sec" style="font-size:16px;color:var(--a)">Importar CSV / JSON<input id="imp" type="file" accept=".csv,.json,text/csv,application/json"></label>
+  <button id="expE">Exportar para el equipo (sin costos)</button><button id="expC" class="sec">Exportar CSV</button><button id="expJ" class="sec">Exportar JSON</button>
+  <div id="lista" style="display:flex;flex-direction:column;gap:8px"></div>
+</section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script>
+/** Dígito verificador GS1 (EAN-8, UPC-A, EAN-13). Recibe el código sin ese dígito. */
+function digitoVerificador(base) {
+    let suma = 0;
+    for (let i = 0; i < base.length; i++) {
+        const peso = i % 2 === 0 ? 3 : 1;
+        suma += Number(base[base.length - 1 - i]) * peso;
+    }
+    return (10 - (suma % 10)) % 10;
+}
+function verificadorOk(codigo) {
+    return digitoVerificador(codigo.slice(0, -1)) === Number(codigo.slice(-1));
+}
+/**
+ * Forma canónica: UPC-A (12) se guarda como EAN-13 con un 0 adelante,
+ * porque iPhone lo lee así. Devuelve null si el largo no sirve.
+ */
+function normalizarCodigo(entrada) {
+    const limpio = entrada.replace(/[\s-]/g, '');
+    if (!/^\d+$/.test(limpio))
+        return null;
+    if (limpio.length === 12)
+        return '0' + limpio;
+    if (limpio.length === 13 || limpio.length === 8)
+        return limpio;
+    return null;
+}
+/** UPC-E (6, 7 u 8 dígitos) a UPC-A de 12. */
+function expandirUpcE(codigo) {
+    if (!/^\d{6,8}$/.test(codigo))
+        return null;
+    const sistema = codigo.length === 6 ? '0' : codigo[0];
+    const d = codigo.length === 6 ? codigo : codigo.slice(1, 7);
+    const ultimo = d[5];
+    let cuerpo;
+    if ('012'.includes(ultimo))
+        cuerpo = d.slice(0, 2) + ultimo + '0000' + d.slice(2, 5);
+    else if (ultimo === '3')
+        cuerpo = d.slice(0, 3) + '00000' + d.slice(3, 5);
+    else if (ultimo === '4')
+        cuerpo = d.slice(0, 4) + '00000' + d[4];
+    else
+        cuerpo = d.slice(0, 5) + '0000' + ultimo;
+    const base = sistema + cuerpo;
+    return base + digitoVerificador(base);
+}
+/** Interpreta una lectura de cámara. Devuelve null si parece mal leída. */
+function leerEscaneo(data, tipo) {
+    const esUpcE = /upc_?e/i.test(tipo);
+    const crudo = esUpcE ? expandirUpcE(data) : data;
+    if (!crudo)
+        return null;
+    const codigo = normalizarCodigo(crudo);
+    return codigo && verificadorOk(codigo) ? codigo : null;
+}
+/** Acepta "125000", "125.000", "125.000,50", "$ 98.500" y "12.5". */
+function parsearNumero(v) {
+    if (typeof v === 'number')
+        return Number.isFinite(v) && v >= 0 ? v : null;
+    if (typeof v !== 'string')
+        return null;
+    let t = v.replace(/[$\s]/g, '');
+    if (!t)
+        return null;
+    if (t.includes(','))
+        t = t.replace(/\./g, '').replace(',', '.');
+    else if (/^\d{1,3}(\.\d{3})+$/.test(t))
+        t = t.replace(/\./g, '');
+    if (!/^\d+(\.\d+)?$/.test(t))
+        return null;
+    return Number(t);
+}
+function formatoPesos(n) {
+    if (n === null)
+        return '—';
+    const [entero, dec] = Math.abs(n).toFixed(2).split('.');
+    const miles = entero.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return `${n < 0 ? '-' : ''}$ ${miles}${dec === '00' ? '' : ',' + dec}`;
+}
+function calcularMargen(costo, venta) {
+    if (costo === null || venta === null || venta <= 0)
+        return null;
+    const ganancia = venta - costo;
+    return {
+        ganancia,
+        margen: (ganancia / venta) * 100, // sobre el precio de venta
+        recargo: costo > 0 ? (ganancia / costo) * 100 : null, // sobre el costo
+    };
+}
+const COLUMNAS = [
+    'ean', 'marca', 'nombre', 'ml', 'url_busqueda',
+    'precio_referencia', 'costo', 'precio_venta',
+];
+function aProducto(fila) {
+    const ean = normalizarCodigo(String(fila.ean ?? ''));
+    if (!ean)
+        return null;
+    const texto = (v) => (v === null || v === undefined ? '' : String(v).trim());
+    return {
+        ean,
+        marca: texto(fila.marca),
+        nombre: texto(fila.nombre),
+        ml: parsearNumero(fila.ml),
+        url_busqueda: texto(fila.url_busqueda),
+        precio_referencia: parsearNumero(fila.precio_referencia),
+        costo: parsearNumero(fila.costo),
+        precio_venta: parsearNumero(fila.precio_venta),
+    };
+}
+function aJSON(productos) {
+    return JSON.stringify(productos, null, 2);
+}
+/** CSV con ";" y coma decimal, como lo espera Excel en Argentina. */
+function aCSV(productos) {
+    const celda = (v) => {
+        if (v === null)
+            return '';
+        const t = typeof v === 'number' ? String(v).replace('.', ',') : v;
+        return /[";,\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    };
+    const filas = productos.map((p) => COLUMNAS.map((c) => celda(p[c])).join(';'));
+    return '\uFEFF' + [COLUMNAS.join(';'), ...filas].join('\r\n');
+}
+function parsearCSV(texto) {
+    const primera = texto.split(/\r?\n/, 1)[0];
+    const sep = [';', '\t', ','].find((s) => primera.includes(s)) ?? ',';
+    const filas = [];
+    let fila = [];
+    let campo = '';
+    let comillas = false;
+    for (let i = 0; i < texto.length; i++) {
+        const c = texto[i];
+        if (comillas) {
+            if (c === '"' && texto[i + 1] === '"') {
+                campo += '"';
+                i++;
+            }
+            else if (c === '"')
+                comillas = false;
+            else
+                campo += c;
+        }
+        else if (c === '"' && campo === '')
+            comillas = true;
+        else if (c === sep) {
+            fila.push(campo);
+            campo = '';
+        }
+        else if (c === '\n') {
+            fila.push(campo);
+            filas.push(fila);
+            fila = [];
+            campo = '';
+        }
+        else if (c !== '\r')
+            campo += c;
+    }
+    if (campo !== '' || fila.length) {
+        fila.push(campo);
+        filas.push(fila);
+    }
+    return filas.filter((f) => f.some((x) => x.trim() !== ''));
+}
+function importar(contenido) {
+    const texto = contenido.replace(/^\uFEFF/, '').trim();
+    let filas;
+    if (texto.startsWith('[')) {
+        filas = JSON.parse(texto);
+    }
+    else {
+        const [cabecera = [], ...resto] = parsearCSV(texto);
+        const nombres = cabecera.map((n) => n.trim().toLowerCase());
+        if (!nombres.includes('ean'))
+            throw new Error('El archivo no tiene una columna "ean".');
+        filas = resto.map((f) => Object.fromEntries(nombres.map((n, i) => [n, f[i] ?? ''])));
+    }
+    const productos = [];
+    let descartadas = 0;
+    for (const f of filas) {
+        const p = f && typeof f === 'object' ? aProducto(f) : null;
+        if (p)
+            productos.push(p);
+        else
+            descartadas++;
+    }
+    return { productos, descartadas };
+}
+/** Al combinar, un campo vacío del archivo no borra un dato que ya tenías. */
+function combinar(actual, nuevos) {
+    const salida = { ...actual };
+    for (const p of nuevos) {
+        const previo = salida[p.ean];
+        const datos = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== null && v !== ''));
+        salida[p.ean] = previo ? { ...previo, ...datos } : p;
+    }
+    return salida;
+}
+const $ = (id) => document.getElementById(id);
+const CAMPOS = ['marca','nombre','ml','costo','precio_venta','precio_referencia','url_busqueda'];
+let cat = {}, col = null, descargas = null, listo = false, actual = '', pestana = 'E';
+const msg = (t) => { $('msg').textContent = t; };
+function el(tag, texto, clase) { const e = document.createElement(tag); if (texto) e.textContent = texto; if (clase) e.className = clase; return e; }
+
+function ver(v) {
+  for (const x of ['E','R','F','C']) $('v' + x).hidden = x !== v;
+  if (v !== 'E') apagar();
+  if (v === 'E' || v === 'C') { pestana = v; $('tabE').className = v === 'E' ? '' : 'sec'; $('tabC').className = v === 'C' ? '' : 'sec'; }
+  if (v === 'C') listar();
+  msg(''); scrollTo(0, 0);
+}
+
+/* Datos */
+const local = {
+  leer() { try { return JSON.parse(localStorage.getItem('perfumes') || '{}'); } catch { return {}; } },
+  escribir() { try { localStorage.setItem('perfumes', JSON.stringify(cat)); } catch { throw new Error('sin almacenamiento'); } },
+};
+async function guardar(p) {
+  if (col) await col.doc(p.ean).set(p);
+  cat[p.ean] = p;
+  if (!col) local.escribir();
+}
+async function borrar(ean) {
+  if (col) await col.doc(ean).delete();
+  delete cat[ean];
+  if (!col) local.escribir();
+}
+async function sinNube() {
+  col = null; cat = local.leer(); listo = true;
+  $('estado').textContent = 'Datos guardados en este teléfono. Exportá un respaldo seguido.';
+  try {
+    const r = await fetch('catalogo.json', { cache: 'no-store' });
+    if (!r.ok) return;
+    const { productos } = importar(await r.text());
+    // Lo publicado actualiza marca, nombre y precios; el costo queda siempre el de cada teléfono.
+    cat = combinar(cat, productos.map((p) => ({ ...p, costo: null })));
+    local.escribir();
+    $('estado').textContent = 'Catálogo del equipo cargado: ' + productos.length + ' productos.';
+    if (!$('vC').hidden) listar();
+  } catch { /* sin catálogo compartido o sin conexión */ }
+}
+(async () => {
+  try {
+    const db = window.claude && await claude.use('db');
+    const user = window.claude && await claude.use('user');
+    const id = user && await user.id();
+    if (!db || !id) return sinNube();
+    col = db.collection('data/users/' + id);
+    col.onSnapshot((snap) => {
+      cat = {};
+      for (const d of snap.docs) cat[d.data().ean] = { ...d.data() };
+      listo = true;
+      $('estado').textContent = 'Catálogo privado, guardado en tu cuenta.';
+      if (!$('vC').hidden) listar();
+    }, () => { listo = false; $('estado').textContent = 'No se pudo leer el catálogo. Recargá la página.'; });
+  } catch { sinNube(); }
+})();
+(async () => {
+  descargas = { async save({ filename, data }) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([data])); a.download = filename;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  } };
+})();
+
+/* Resultado y formulario */
+function enlaces(caja, p, ean) {
+  const nombre = p ? `${p.marca} ${p.nombre}`.trim() : '';
+  const lista = [];
+  if (p && /^https:\/\//i.test(p.url_busqueda)) lista.push(['Abrir ficha', p.url_busqueda]);
+  if (nombre) { const n = encodeURIComponent(nombre); lista.push(['Buscar en Juleriaque', `https://www.juleriaque.com.ar/${n}?_q=${n}&map=ft`]); }
+  lista.push([nombre ? 'Buscar en Google' : 'Buscar el código en Google', `https://www.google.com/search?q=${encodeURIComponent(nombre || ean)}`]);
+  for (const [t, u] of lista) { const a = el('a', t, 'btn sec'); a.href = u; a.target = '_blank'; a.rel = 'noopener'; caja.append(a); }
+}
+function enlacesAlta() {
+  const caja = $('fLinks'); caja.textContent = '';
+  if (cat[actual]) return;
+  enlaces(caja, { marca: $('marca').value, nombre: $('nombre').value, url_busqueda: '' }, actual);
+  if (!`${$('marca').value}${$('nombre').value}`.trim()) caja.append(el('div', 'Para buscar en Juleriaque, escribí la marca o el nombre.', 's'));
+}
+const PROXY = 'https://productos.santiagolewickii.workers.dev/';
+let turno = 0;
+async function consultarWeb(ean) {
+  const corte = new AbortController(), reloj = setTimeout(() => corte.abort(), 8000);
+  try {
+    const r = await fetch(PROXY + '?ean=' + ean, { signal: corte.signal });
+    if (!r.ok) throw new Error(r.status);
+    return await r.json();
+  } finally { clearTimeout(reloj); }
+}
+async function abrir(ean) {
+  if (!listo) return msg('El catálogo todavía está cargando.');
+  const mio = ++turno;
+  let web = null;
+  msg('Consultando Juleriaque…');
+  try { web = await consultarWeb(ean); } catch { /* se usa lo guardado */ }
+  if (mio !== turno) return;
+  if (web && web.encontrado) {
+    const previo = cat[ean];
+    const p = {
+      ean, marca: web.marca, nombre: web.nombre, ml: web.ml, url_busqueda: web.url,
+      precio_referencia: web.precio, costo: previo ? previo.costo : null, precio_venta: previo ? previo.precio_venta : null,
+    };
+    cat[ean] = p;
+    try { await guardar(p); } catch { /* se muestra igual */ }
+    resultado(ean);
+    return msg(web.disponible ? '✓ Disponible en la tienda online' : 'Sin stock en la tienda online');
+  }
+  if (cat[ean]) resultado(ean); else formulario(ean);
+  msg(web ? 'No figura en Juleriaque.' : 'No se pudo consultar Juleriaque. Se muestra lo guardado.');
+}
+function resultado(ean) {
+  const p = cat[ean]; actual = ean; ver('R');
+  const caja = $('vR'); caja.textContent = '';
+  const card = el('div', '', 'card');
+  const dato = (k, v, color) => { const f = el('div', '', 'fila'), b = el('b', v); if (color) b.style.color = color; f.append(el('span', k, 's'), b); card.append(f); };
+  dato('Tamaño', p.ml === null ? '—' : p.ml + ' ml');
+  dato('Precio web / referencia', formatoPesos(p.precio_referencia));
+  dato('Costo', formatoPesos(p.costo));
+  dato('Precio de venta', formatoPesos(p.precio_venta));
+  const m = calcularMargen(p.costo, p.precio_venta);
+  if (m) {
+    const c = m.ganancia < 0 ? 'var(--mal)' : 'var(--ok)';
+    dato('Ganancia', formatoPesos(m.ganancia), c);
+    dato('Margen (sobre venta)', m.margen.toFixed(1) + ' %', c);
+    if (m.recargo !== null) dato('Recargo (sobre costo)', m.recargo.toFixed(1) + ' %', c);
+  }
+  const editar = el('button', 'Editar'); editar.onclick = () => formulario(ean);
+  const volver = el('button', 'Volver', 'sec'); volver.onclick = () => ver(pestana);
+  caja.append(el('div', 'Código ' + ean, 's'), el('h1', [p.marca, p.nombre].filter(Boolean).join(' · ') || 'Sin nombre'), card, editar);
+  enlaces(caja, p, ean); caja.append(volver);
+}
+function formulario(ean) {
+  const p = cat[ean]; actual = ean; ver('F');
+  $('fTitulo').textContent = p ? 'Editar producto' : 'Alta rápida';
+  $('fEan').textContent = 'Código ' + ean;
+  for (const k of CAMPOS) $(k).value = p && p[k] !== null ? String(p[k]).replace(typeof p[k] === 'number' ? '.' : '', typeof p[k] === 'number' ? ',' : '') : '';
+  $('borrar').hidden = !p; $('borrar').textContent = 'Borrar producto';
+  enlacesAlta();
+}
+$('marca').addEventListener('input', enlacesAlta);
+$('nombre').addEventListener('input', enlacesAlta);
+$('guardar').onclick = async () => {
+  if (!$('nombre').value.trim()) return msg('Falta el nombre.');
+  const malo = ['ml','costo','precio_venta','precio_referencia'].find((k) => $(k).value.trim() && parsearNumero($(k).value) === null);
+  if (malo) return msg('Número inválido en ' + malo.replace('_', ' ') + '.');
+  const p = aProducto({ ean: actual, ...Object.fromEntries(CAMPOS.map((k) => [k, $(k).value])) });
+  try { await guardar(p); resultado(p.ean); msg('Guardado ✓'); } catch { msg('No se pudo guardar. Probá de nuevo.'); }
+};
+$('cancelar').onclick = () => (cat[actual] ? resultado(actual) : ver(pestana));
+$('borrar').onclick = async () => {
+  if ($('borrar').textContent !== 'Tocá otra vez para borrar') return ($('borrar').textContent = 'Tocá otra vez para borrar');
+  try { await borrar(actual); ver('C'); } catch { msg('No se pudo borrar.'); }
+};
+
+/* Catálogo */
+const orden = () => Object.values(cat).sort((a, b) => `${a.marca} ${a.nombre}`.localeCompare(`${b.marca} ${b.nombre}`));
+const simple = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function listar() {
+  const todos = orden(), q = simple($('q').value.trim());
+  $('total').textContent = todos.length + ' productos';
+  const caja = $('lista'); caja.textContent = '';
+  for (const p of todos.filter((x) => simple(`${x.ean} ${x.marca} ${x.nombre}`).includes(q))) {
+    const b = el('button', '', 'card'), f = el('div', '', 'fila');
+    f.append(el('span', p.ean, 's'), el('span', formatoPesos(p.precio_venta), 's'));
+    b.append(el('span', [p.marca, p.nombre].filter(Boolean).join(' · ') || 'Sin nombre'), f);
+    b.onclick = () => resultado(p.ean); caja.append(b);
+  }
+}
+$('q').oninput = listar;
+async function exportar(tipo) {
+  try { await descargas.save({ filename: 'catalogo-perfumes.' + tipo, data: tipo === 'csv' ? aCSV(orden()) : aJSON(orden()) }); }
+  catch { msg('No se descargó el archivo.'); }
+}
+$('expE').onclick = () => descargas.save({ filename: 'catalogo.json', data: aJSON(orden().map((p) => ({ ...p, costo: null }))) });
+$('expC').onclick = () => exportar('csv');
+$('expJ').onclick = () => exportar('json');
+$('imp').onchange = async (e) => {
+  const archivo = e.target.files[0]; e.target.value = '';
+  if (!archivo || !listo) return;
+  let hechos = 0;
+  try {
+    const texto = await archivo.text();
+    if (texto.includes('\uFFFD')) return msg('Guardá el archivo como CSV UTF-8 y probá de nuevo.');
+    const { productos, descartadas } = importar(texto);
+    const unidos = combinar(cat, productos);
+    for (const ean of new Set(productos.map((p) => p.ean))) { msg(`Importando ${++hechos}…`); await guardar(unidos[ean]); }
+    listar(); msg(`Importados: ${hechos}. Descartados: ${descartadas}.`);
+  } catch { msg(`No se pudo importar (se guardaron ${Math.max(hechos - 1, 0)}). Revisá que tenga la columna ean.`); }
+};
+
+/* Lectura de códigos */
+let flujo = null, reloj = null, luz = false;
+const lienzo = document.createElement('canvas');
+function leer(fuente, ancho, alto, escala, giro, franja) {
+  const Z = window.ZXing;
+  const w = Math.round(ancho * escala), h = Math.round(alto * franja * escala);
+  lienzo.width = giro ? h : w; lienzo.height = giro ? w : h;
+  const g = lienzo.getContext('2d', { willReadFrequently: true });
+  g.save(); if (giro) { g.translate(h, 0); g.rotate(Math.PI / 2); }
+  g.drawImage(fuente, 0, alto * (1 - franja) / 2, ancho, alto * franja, 0, 0, w, h); g.restore();
+  const pistas = new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.UPC_E]], [Z.DecodeHintType.TRY_HARDER, true]]);
+  try {
+    const r = new Z.MultiFormatReader().decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(lienzo))), pistas);
+    return leerEscaneo(r.getText(), Z.BarcodeFormat[r.getBarcodeFormat()]);
+  } catch { return null; }
+}
+function detectado(ean) { apagar(); if (navigator.vibrate) navigator.vibrate(120); abrir(ean); msg('✓ Detectado ' + ean); }
+function apagar() {
+  clearInterval(reloj); if (flujo) flujo.getTracks().forEach((t) => t.stop()); flujo = null; luz = false;
+  $('video').hidden = $('luz').hidden = true; $('camara').textContent = 'Encender cámara';
+}
+$('camara').onclick = async () => {
+  if (flujo) return apagar();
+  if (!window.ZXing) return msg('No cargó el lector. Escribí el código.');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } } });
+    if ($('vE').hidden || flujo) return s.getTracks().forEach((t) => t.stop());
+    flujo = s; const v = $('video'); v.srcObject = s; v.hidden = false; await v.play();
+    $('camara').textContent = 'Apagar cámara'; msg('Apuntá al código de barras');
+    const pista = s.getVideoTracks()[0];
+    $('luz').hidden = !(pista.getCapabilities && pista.getCapabilities().torch);
+    reloj = setInterval(() => { if (!v.videoWidth) return; const e = leer(v, v.videoWidth, v.videoHeight, 1, false, 0.5); if (e) detectado(e); }, 200);
+  } catch { apagar(); msg('La cámara en vivo no está disponible acá. Abrí el link en Safari o usá "Sacar foto".'); }
+};
+$('luz').onclick = () => { luz = !luz; flujo.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: luz }] }).catch(() => msg('La linterna no está disponible.')); };
+$('foto').onchange = async (e) => {
+  const archivo = e.target.files[0]; e.target.value = '';
+  if (!archivo) return;
+  if (!window.ZXing) return msg('No cargó el lector. Escribí el código.');
+  msg('Leyendo…');
+  const img = new Image(), url = URL.createObjectURL(archivo);
+  try {
+    img.src = url; await img.decode();
+    const base = Math.min(1, 1600 / Math.max(img.width, img.height));
+    for (const giro of [false, true]) for (const escala of [1, 0.6, 0.35]) for (const franja of [1, 0.4]) {
+      const ean = leer(img, img.width, img.height, base * escala, giro, franja);
+      if (ean) return detectado(ean);
+    }
+    msg('No pude leerlo. Acercate, evitá reflejos o escribí el código.');
+  } catch { msg('No se pudo abrir la foto.'); } finally { URL.revokeObjectURL(url); }
+};
+let dudoso = '';
+$('buscar').onclick = () => {
+  const ean = normalizarCodigo($('manual').value);
+  if (!ean) return msg('El código tiene que tener 8, 12 o 13 dígitos.');
+  if (!verificadorOk(ean) && dudoso !== ean) { dudoso = ean; return msg('Revisá el número: no coincide el verificador. Tocá otra vez para usarlo igual.'); }
+  abrir(ean);
+};
+$('tabE').onclick = () => { turno++; ver('E'); };
+$('tabC').onclick = () => { turno++; ver('C'); };
+addEventListener('pagehide', apagar);
+</script></body></html>
