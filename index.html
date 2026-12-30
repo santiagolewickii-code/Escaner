@@ -43,6 +43,7 @@ input[type=file]{display:none}
   <label>Costo ($)<input id="costo" inputmode="decimal"></label>
   <label>Precio de venta ($)<input id="precio_venta" inputmode="decimal"></label>
   <label>Precio de referencia ($)<input id="precio_referencia" inputmode="decimal"></label>
+  <label>Descuento Juleriaque (%)<input id="descuento_pct" inputmode="decimal" placeholder="Ej: 20"></label>
   <label>Link a la ficha (opcional)<input id="url_busqueda" inputmode="url" autocapitalize="none"></label>
   <button id="guardar">Guardar</button><button id="cancelar" class="sec">Cancelar</button><button id="borrar" class="sec" hidden>Borrar producto</button>
 </section>
@@ -67,10 +68,6 @@ function digitoVerificador(base) {
 function verificadorOk(codigo) {
     return digitoVerificador(codigo.slice(0, -1)) === Number(codigo.slice(-1));
 }
-/**
- * Forma canónica: UPC-A (12) se guarda como EAN-13 con un 0 adelante,
- * porque iPhone lo lee así. Devuelve null si el largo no sirve.
- */
 function normalizarCodigo(entrada) {
     const limpio = entrada.replace(/[\s-]/g, '');
     if (!/^\d+$/.test(limpio))
@@ -81,7 +78,6 @@ function normalizarCodigo(entrada) {
         return limpio;
     return null;
 }
-/** UPC-E (6, 7 u 8 dígitos) a UPC-A de 12. */
 function expandirUpcE(codigo) {
     if (!/^\d{6,8}$/.test(codigo))
         return null;
@@ -100,7 +96,6 @@ function expandirUpcE(codigo) {
     const base = sistema + cuerpo;
     return base + digitoVerificador(base);
 }
-/** Interpreta una lectura de cámara. Devuelve null si parece mal leída. */
 function leerEscaneo(data, tipo) {
     const esUpcE = /upc_?e/i.test(tipo);
     const crudo = esUpcE ? expandirUpcE(data) : data;
@@ -109,13 +104,12 @@ function leerEscaneo(data, tipo) {
     const codigo = normalizarCodigo(crudo);
     return codigo && verificadorOk(codigo) ? codigo : null;
 }
-/** Acepta "125000", "125.000", "125.000,50", "$ 98.500" y "12.5". */
 function parsearNumero(v) {
     if (typeof v === 'number')
         return Number.isFinite(v) && v >= 0 ? v : null;
     if (typeof v !== 'string')
         return null;
-    let t = v.replace(/[$\s]/g, '');
+    let t = v.replace(/[$%\s]/g, '');
     if (!t)
         return null;
     if (t.includes(','))
@@ -127,7 +121,7 @@ function parsearNumero(v) {
     return Number(t);
 }
 function formatoPesos(n) {
-    if (n === null)
+    if (n === null || n === undefined)
         return '—';
     const [entero, dec] = Math.abs(n).toFixed(2).split('.');
     const miles = entero.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
@@ -139,13 +133,34 @@ function calcularMargen(costo, venta) {
     const ganancia = venta - costo;
     return {
         ganancia,
-        margen: (ganancia / venta) * 100, // sobre el precio de venta
-        recargo: costo > 0 ? (ganancia / costo) * 100 : null, // sobre el costo
+        margen: (ganancia / venta) * 100,
+        recargo: costo > 0 ? (ganancia / costo) * 100 : null,
+    };
+}
+/** Calcula precio con descuento y porcentaje a partir de precio_referencia, descuento_pct y/o precio_final. */
+function calcularDescuento(p) {
+    const ref = p.precio_referencia;
+    let pct = p.descuento_pct;
+    let finalPrecio = p.precio_final ?? null;
+
+    if (finalPrecio !== null && ref !== null && ref > finalPrecio && (pct === null || pct === undefined)) {
+        pct = ((ref - finalPrecio) / ref) * 100;
+    }
+    if (finalPrecio === null && ref !== null && ref > 0 && pct !== null && pct > 0 && pct < 100) {
+        finalPrecio = ref * (1 - pct / 100);
+    }
+    if ((pct === null || pct === undefined) && ref !== null && finalPrecio !== null && ref > finalPrecio) {
+        pct = ((ref - finalPrecio) / ref) * 100;
+    }
+    return {
+        tieneDescuento: finalPrecio !== null && ref !== null && finalPrecio < ref,
+        precioConDescuento: finalPrecio,
+        porcentaje: pct !== null && pct !== undefined && pct > 0 ? pct : null,
     };
 }
 const COLUMNAS = [
     'ean', 'marca', 'nombre', 'ml', 'url_busqueda',
-    'precio_referencia', 'costo', 'precio_venta',
+    'precio_referencia', 'costo', 'precio_venta', 'descuento_pct',
 ];
 function aProducto(fila) {
     const ean = normalizarCodigo(String(fila.ean ?? ''));
@@ -161,15 +176,16 @@ function aProducto(fila) {
         precio_referencia: parsearNumero(fila.precio_referencia),
         costo: parsearNumero(fila.costo),
         precio_venta: parsearNumero(fila.precio_venta),
+        descuento_pct: parsearNumero(fila.descuento_pct),
+        precio_final: parsearNumero(fila.precio_final),
     };
 }
 function aJSON(productos) {
     return JSON.stringify(productos, null, 2);
 }
-/** CSV con ";" y coma decimal, como lo espera Excel en Argentina. */
 function aCSV(productos) {
     const celda = (v) => {
-        if (v === null)
+        if (v === null || v === undefined)
             return '';
         const t = typeof v === 'number' ? String(v).replace('.', ',') : v;
         return /[";,\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
@@ -187,34 +203,16 @@ function parsearCSV(texto) {
     for (let i = 0; i < texto.length; i++) {
         const c = texto[i];
         if (comillas) {
-            if (c === '"' && texto[i + 1] === '"') {
-                campo += '"';
-                i++;
-            }
-            else if (c === '"')
-                comillas = false;
-            else
-                campo += c;
+            if (c === '"' && texto[i + 1] === '"') { campo += '"'; i++; }
+            else if (c === '"') comillas = false;
+            else campo += c;
         }
-        else if (c === '"' && campo === '')
-            comillas = true;
-        else if (c === sep) {
-            fila.push(campo);
-            campo = '';
-        }
-        else if (c === '\n') {
-            fila.push(campo);
-            filas.push(fila);
-            fila = [];
-            campo = '';
-        }
-        else if (c !== '\r')
-            campo += c;
+        else if (c === '"' && campo === '') comillas = true;
+        else if (c === sep) { fila.push(campo); campo = ''; }
+        else if (c === '\n') { fila.push(campo); filas.push(fila); fila = []; campo = ''; }
+        else if (c !== '\r') campo += c;
     }
-    if (campo !== '' || fila.length) {
-        fila.push(campo);
-        filas.push(fila);
-    }
+    if (campo !== '' || fila.length) { fila.push(campo); filas.push(fila); }
     return filas.filter((f) => f.some((x) => x.trim() !== ''));
 }
 function importar(contenido) {
@@ -234,14 +232,11 @@ function importar(contenido) {
     let descartadas = 0;
     for (const f of filas) {
         const p = f && typeof f === 'object' ? aProducto(f) : null;
-        if (p)
-            productos.push(p);
-        else
-            descartadas++;
+        if (p) productos.push(p);
+        else descartadas++;
     }
     return { productos, descartadas };
 }
-/** Al combinar, un campo vacío del archivo no borra un dato que ya tenías. */
 function combinar(actual, nuevos) {
     const salida = { ...actual };
     for (const p of nuevos) {
@@ -252,7 +247,7 @@ function combinar(actual, nuevos) {
     return salida;
 }
 const $ = (id) => document.getElementById(id);
-const CAMPOS = ['marca','nombre','ml','costo','precio_venta','precio_referencia','url_busqueda'];
+const CAMPOS = ['marca','nombre','ml','costo','precio_venta','precio_referencia','descuento_pct','url_busqueda'];
 let cat = {}, col = null, descargas = null, listo = false, actual = '', pestana = 'E';
 const msg = (t) => { $('msg').textContent = t; };
 function el(tag, texto, clase) { const e = document.createElement(tag); if (texto) e.textContent = texto; if (clase) e.className = clase; return e; }
@@ -287,12 +282,11 @@ async function sinNube() {
     const r = await fetch('catalogo.json', { cache: 'no-store' });
     if (!r.ok) return;
     const { productos } = importar(await r.text());
-    // Lo publicado actualiza marca, nombre y precios; el costo queda siempre el de cada teléfono.
     cat = combinar(cat, productos.map((p) => ({ ...p, costo: null })));
     local.escribir();
     $('estado').textContent = 'Catálogo del equipo cargado: ' + productos.length + ' productos.';
     if (!$('vC').hidden) listar();
-  } catch { /* sin catálogo compartido o sin conexión */ }
+  } catch { }
 }
 (async () => {
   try {
@@ -349,16 +343,29 @@ async function abrir(ean) {
   const mio = ++turno;
   let web = null;
   msg('Consultando Juleriaque…');
-  try { web = await consultarWeb(ean); } catch { /* se usa lo guardado */ }
+  try { web = await consultarWeb(ean); } catch { }
   if (mio !== turno) return;
   if (web && web.encontrado) {
     const previo = cat[ean];
+    const listaWeb = parsearNumero(web.precio_lista ?? web.precio_tachado ?? web.precio);
+    const ofertaWeb = parsearNumero(web.precio_descuento ?? web.precio_oferta ?? web.precio_final);
+    const pctWeb = parsearNumero(web.descuento ?? web.descuento_pct ?? web.off);
+    const precioRef = listaWeb ?? ofertaWeb;
+    const precioFinal = ofertaWeb && listaWeb && ofertaWeb < listaWeb ? ofertaWeb : (previo ? previo.precio_final : null);
     const p = {
-      ean, marca: web.marca, nombre: web.nombre, ml: web.ml, url_busqueda: web.url,
-      precio_referencia: web.precio, costo: previo ? previo.costo : null, precio_venta: previo ? previo.precio_venta : null,
+      ean,
+      marca: web.marca,
+      nombre: web.nombre,
+      ml: web.ml,
+      url_busqueda: web.url,
+      precio_referencia: precioRef,
+      descuento_pct: pctWeb ?? (previo ? previo.descuento_pct : null),
+      precio_final: precioFinal,
+      costo: previo ? previo.costo : null,
+      precio_venta: previo ? previo.precio_venta : null,
     };
     cat[ean] = p;
-    try { await guardar(p); } catch { /* se muestra igual */ }
+    try { await guardar(p); } catch { }
     resultado(ean);
     return msg(web.disponible ? '✓ Disponible en la tienda online' : 'Sin stock en la tienda online');
   }
@@ -370,8 +377,15 @@ function resultado(ean) {
   const caja = $('vR'); caja.textContent = '';
   const card = el('div', '', 'card');
   const dato = (k, v, color) => { const f = el('div', '', 'fila'), b = el('b', v); if (color) b.style.color = color; f.append(el('span', k, 's'), b); card.append(f); };
+  const desc = calcularDescuento(p);
   dato('Tamaño', p.ml === null ? '—' : p.ml + ' ml');
   dato('Precio web / referencia', formatoPesos(p.precio_referencia));
+  if (desc.porcentaje !== null) {
+    dato('Descuento', desc.porcentaje.toFixed(0) + ' % OFF', 'var(--ok)');
+  }
+  if (desc.precioConDescuento !== null) {
+    dato('Precio con descuento', formatoPesos(desc.precioConDescuento), 'var(--ok)');
+  }
   dato('Costo', formatoPesos(p.costo));
   dato('Precio de venta', formatoPesos(p.precio_venta));
   const m = calcularMargen(p.costo, p.precio_venta);
@@ -390,7 +404,7 @@ function formulario(ean) {
   const p = cat[ean]; actual = ean; ver('F');
   $('fTitulo').textContent = p ? 'Editar producto' : 'Alta rápida';
   $('fEan').textContent = 'Código ' + ean;
-  for (const k of CAMPOS) $(k).value = p && p[k] !== null ? String(p[k]).replace(typeof p[k] === 'number' ? '.' : '', typeof p[k] === 'number' ? ',' : '') : '';
+  for (const k of CAMPOS) $(k).value = p && p[k] !== null && p[k] !== undefined ? String(p[k]).replace(typeof p[k] === 'number' ? '.' : '', typeof p[k] === 'number' ? ',' : '') : '';
   $('borrar').hidden = !p; $('borrar').textContent = 'Borrar producto';
   enlacesAlta();
 }
@@ -398,9 +412,10 @@ $('marca').addEventListener('input', enlacesAlta);
 $('nombre').addEventListener('input', enlacesAlta);
 $('guardar').onclick = async () => {
   if (!$('nombre').value.trim()) return msg('Falta el nombre.');
-  const malo = ['ml','costo','precio_venta','precio_referencia'].find((k) => $(k).value.trim() && parsearNumero($(k).value) === null);
+  const malo = ['ml','costo','precio_venta','precio_referencia','descuento_pct'].find((k) => $(k).value.trim() && parsearNumero($(k).value) === null);
   if (malo) return msg('Número inválido en ' + malo.replace('_', ' ') + '.');
-  const p = aProducto({ ean: actual, ...Object.fromEntries(CAMPOS.map((k) => [k, $(k).value])) });
+  const previo = cat[actual] || {};
+  const p = aProducto({ ean: actual, precio_final: previo.precio_final ?? null, ...Object.fromEntries(CAMPOS.map((k) => [k, $(k).value])) });
   try { await guardar(p); resultado(p.ean); msg('Guardado ✓'); } catch { msg('No se pudo guardar. Probá de nuevo.'); }
 };
 $('cancelar').onclick = () => (cat[actual] ? resultado(actual) : ver(pestana));
@@ -418,7 +433,11 @@ function listar() {
   const caja = $('lista'); caja.textContent = '';
   for (const p of todos.filter((x) => simple(`${x.ean} ${x.marca} ${x.nombre}`).includes(q))) {
     const b = el('button', '', 'card'), f = el('div', '', 'fila');
-    f.append(el('span', p.ean, 's'), el('span', formatoPesos(p.precio_venta), 's'));
+    const desc = calcularDescuento(p);
+    const etiquetaPrecio = desc.precioConDescuento !== null
+      ? `${formatoPesos(desc.precioConDescuento)}${desc.porcentaje ? ` (-${desc.porcentaje.toFixed(0)}%)` : ''}`
+      : formatoPesos(p.precio_venta);
+    f.append(el('span', p.ean, 's'), el('span', etiquetaPrecio, 's'));
     b.append(el('span', [p.marca, p.nombre].filter(Boolean).join(' · ') || 'Sin nombre'), f);
     b.onclick = () => resultado(p.ean); caja.append(b);
   }
