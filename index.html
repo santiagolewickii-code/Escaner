@@ -152,12 +152,12 @@ function calcularDescuento(p) {
     if (finalPrecio === null && ref !== null && ref > 0 && pct !== null && pct > 0 && pct < 100) {
         finalPrecio = ref * (1 - pct / 100);
     }
-    const tieneDescuento = finalPrecio !== null && ref !== null && finalPrecio < ref && pct !== null && pct > 0;
+    const tieneDescuento = finalPrecio !== null && ref !== null && finalPrecio < ref;
     return {
         tieneDescuento,
         precioReferencia: ref,
         precioConDescuento: tieneDescuento ? finalPrecio : null,
-        porcentaje: tieneDescuento ? pct : null,
+        porcentaje: tieneDescuento && pct > 0 ? pct : null,
         precioBaseCuotas: tieneDescuento ? finalPrecio : ref,
     };
 }
@@ -377,7 +377,9 @@ function resultado(ean) {
   if (desc.tieneDescuento) {
     const descUsd = formatoUsd(desc.precioConDescuento);
     dato('Precio con descuento', `${formatoPesos(desc.precioConDescuento)}${descUsd ? ` (${descUsd})` : ''}`, 'var(--ok)');
-    dato('Descuento', `${desc.porcentaje.toFixed(0)} % OFF`, 'var(--ok)');
+    if (desc.porcentaje !== null) {
+      dato('Descuento', `${desc.porcentaje.toFixed(0)} % OFF`, 'var(--ok)');
+    }
   }
 
   if (desc.precioBaseCuotas !== null && desc.precioBaseCuotas > 0) {
