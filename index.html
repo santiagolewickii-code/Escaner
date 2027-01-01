@@ -2,7 +2,7 @@
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Escáner de perfumes</title>
-<meta name="claude:search" content="Escáner de códigos de barras de perfumes con catálogo propio. Permite leer o escribir un código, guardar precios, calcular ganancia y margen, e importar o exportar CSV y JSON.">
+<meta name="claude:search" content="Escáner de códigos de barras de perfumes con catálogo propio y enlaces a Juleriaque.com.ar.">
 <style>
 :root{--f:#FFF;--c:#FFF;--t:#111;--s:#808080;--a:#111;--sa:#FFF;--b:#EAEAEA;--ok:#1F7A4D;--mal:#B3372F}
 @media(prefers-color-scheme:dark){:root{--f:#0C0C0C;--c:#0C0C0C;--t:#F2F2F2;--s:#8C8C8C;--a:#F2F2F2;--sa:#0C0C0C;--b:#262626;--ok:#6FCF97;--mal:#EC8A80}}
@@ -38,7 +38,7 @@ video{width:100%;aspect-ratio:4/3;object-fit:cover;background:#000;border-radius
 input[type=file]{display:none}
 </style></head><body><main>
 <h1>Escáner de perfumes</h1>
-<div class="s" id="estado">Catálogo local listo</div>
+<div class="s" id="estado">Catálogo local listo · Ref. Juleriaque.com.ar</div>
 <nav><button id="tabE">Escáner</button><button id="tabC" class="sec">Catálogo</button></nav>
 <div id="msg" role="status"></div>
 <section id="vE">
@@ -57,7 +57,7 @@ input[type=file]{display:none}
   <label>ml<input id="ml" inputmode="decimal"></label>
   <label>Costo ($)<input id="costo" inputmode="decimal"></label>
   <label>Precio de venta ($)<input id="precio_venta" inputmode="decimal"></label>
-  <label>Precio de referencia ($)<input id="precio_referencia" inputmode="decimal"></label>
+  <label>Precio de referencia Juleriaque ($)<input id="precio_referencia" inputmode="decimal"></label>
   <label>Descuento Juleriaque (%)<input id="descuento_pct" inputmode="decimal" placeholder="Ej: 30"></label>
   <label>Link a la ficha (opcional)<input id="url_busqueda" inputmode="url" autocapitalize="none"></label>
   <button id="guardar">Guardar</button><button id="cancelar" class="sec">Cancelar</button><button id="borrar" class="sec" hidden>Borrar producto</button>
@@ -87,6 +87,10 @@ let streamActual = null;
 let trackActual = null;
 let linternaActiva = false;
 let escaneando = false;
+
+function urlJuleriaqueBusqueda(texto) {
+  return `https://www.juleriaque.com.ar/catalogsearch/result/?q=${encodeURIComponent(String(texto || '').trim())}`;
+}
 
 function setMsg(texto, tipo = '') {
   msgEl.textContent = texto || '';
@@ -129,7 +133,7 @@ async function cargarDolarBlue() {
 }
 
 function actualizarEstado() {
-  estadoEl.textContent = `Catálogo local: ${Object.keys(catalogo).length} · Dólar blue ref: $ ${Math.round(dolarBlue).toLocaleString('es-AR')}`;
+  estadoEl.textContent = `Catálogo: ${Object.keys(catalogo).length} · Juleriaque.com.ar · Blue: $ ${Math.round(dolarBlue).toLocaleString('es-AR')}`;
 }
 
 function cargarCatalogo() {
@@ -253,7 +257,6 @@ function aProducto(fila) {
   };
 }
 
-// Los productos editados a mano no se pisan con el catálogo del equipo: solo se completan huecos.
 function sumarEquipo(actual, equipo) {
   const libres = [];
   const salida = { ...(actual || {}) };
@@ -294,6 +297,9 @@ function abrirResultado(ean) {
   const margen = (ganancia !== null && p.precio_venta > 0) ? (ganancia / p.precio_venta) * 100 : null;
   const baseCuotas = desc.precioBaseCuotas ?? p.precio_venta;
   const usdVenta = formatoUsd(p.precio_venta);
+  const queryNombre = [p.marca, p.nombre, p.ml ? `${p.ml}ml` : ''].filter(Boolean).join(' ').trim();
+  const linkEan = urlJuleriaqueBusqueda(p.ean);
+  const linkNombre = queryNombre ? urlJuleriaqueBusqueda(queryNombre) : '';
 
   vR.innerHTML = `
     <div class="card">
@@ -308,7 +314,7 @@ function abrirResultado(ean) {
       <div class="fila"><span>Ganancia</span><b class="${ganancia === null ? '' : ganancia >= 0 ? 'ok' : 'mal'}">${formatoPesos(ganancia)}</b></div>
       <div class="fila"><span>Margen</span><b>${margen === null ? '—' : `${margen.toFixed(1)}%`}</b></div>
       ${desc.tieneDescuento ? `
-        <div class="fila"><span>Referencia</span><b>${formatoPesos(desc.precioReferencia)}</b></div>
+        <div class="fila"><span>Ref. Juleriaque</span><b>${formatoPesos(desc.precioReferencia)}</b></div>
         <div class="fila"><span>Con descuento (${Math.round(desc.porcentaje)}%)</span><b class="ok">${formatoPesos(desc.precioConDescuento)}</b></div>
       ` : ''}
       ${baseCuotas ? `
@@ -318,7 +324,8 @@ function abrirResultado(ean) {
           <div class="fila"><span>6 cuotas</span><b>${formatoPesos(baseCuotas / 6)}</b></div>
         </div>
       ` : ''}
-      ${p.url_busqueda ? `<a class="btn sec" href="${escapeAttr(p.url_busqueda)}" target="_blank" rel="noopener">Abrir ficha</a>` : ''}
+      <a class="btn sec" href="${escapeAttr(p.url_busqueda || linkEan)}" target="_blank" rel="noopener">${p.url_busqueda ? 'Abrir ficha guardada' : 'Buscar código en Juleriaque.com.ar'}</a>
+      ${linkNombre ? `<a class="btn sec" href="${escapeAttr(linkNombre)}" target="_blank" rel="noopener">Buscar nombre en Juleriaque.com.ar</a>` : ''}
       <button id="editarActual">Editar producto</button>
       <button id="volverEscaner" class="sec">Escanear otro</button>
     </div>
@@ -342,7 +349,10 @@ function abrirFormulario(ean) {
   $('descuento_pct').value = p.descuento_pct ?? '';
   $('url_busqueda').value = p.url_busqueda || '';
   $('borrar').hidden = !catalogo[ean];
-  $('fLinks').innerHTML = '';
+  $('fLinks').innerHTML = `
+    <a class="btn sec" href="${escapeAttr(urlJuleriaqueBusqueda(ean))}" target="_blank" rel="noopener">Consultar código en Juleriaque.com.ar</a>
+    ${p.url_busqueda ? `<a class="btn sec" href="${escapeAttr(p.url_busqueda)}" target="_blank" rel="noopener">Abrir ficha guardada</a>` : ''}
+  `;
   mostrarVista('F');
 }
 
