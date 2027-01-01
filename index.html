@@ -28,15 +28,17 @@ button.card{gap:2px;padding:14px 0}
 .fila{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
 .fila b{font-weight:500;text-align:right;font-variant-numeric:tabular-nums}
 .s{color:var(--s);font-size:13px}
-.dolar-banner{display:flex;justify-content:space-between;align-items:baseline;font-size:13px}
-.dolar-banner b{font-weight:500}
+.ok{color:var(--ok)}
+.mal{color:var(--mal)}
+.dolar-banner{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--s)}
+.dolar-banner b{font-weight:500;color:var(--t)}
 .cuotas{display:flex;flex-direction:column;gap:10px;padding-top:16px;border-top:1px solid var(--b)}
 video{width:100%;aspect-ratio:4/3;object-fit:cover;background:#000;border-radius:8px}
 #msg{min-height:1.5em;font-size:13px;margin:-6px 0}
 input[type=file]{display:none}
 </style></head><body><main>
 <h1>Escáner de perfumes</h1>
-<div class="s" id="estado">Conectando con tu catálogo…</div>
+<div class="s" id="estado">Catálogo local listo</div>
 <nav><button id="tabE">Escáner</button><button id="tabC" class="sec">Catálogo</button></nav>
 <div id="msg" role="status"></div>
 <section id="vE">
@@ -69,14 +71,46 @@ input[type=file]{display:none}
 </main>
 <script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
 <script>
+const STORAGE_KEY = 'club_perfume_catalogo_v1';
 const DOLAR_BLUE_FALLBACK = 1720;
 let dolarBlue = DOLAR_BLUE_FALLBACK;
+
+const $ = (id) => document.getElementById(id);
+const estadoEl = $('estado'), msgEl = $('msg');
+const vE = $('vE'), vR = $('vR'), vF = $('vF'), vC = $('vC');
+const tabE = $('tabE'), tabC = $('tabC');
+
+let catalogo = cargarCatalogo();
+let eanActual = null;
+let codeReader = null;
+let streamActual = null;
+let trackActual = null;
+let linternaActiva = false;
+let escaneando = false;
+
+function setMsg(texto, tipo = '') {
+  msgEl.textContent = texto || '';
+  msgEl.className = tipo === 'ok' ? 'ok' : tipo === 'mal' ? 'mal' : 's';
+}
+
+function mostrarVista(vista) {
+  detenerCamara();
+  vE.hidden = vista !== 'E';
+  vR.hidden = vista !== 'R';
+  vF.hidden = vista !== 'F';
+  vC.hidden = vista !== 'C';
+  const enCatalogo = vista === 'C';
+  tabE.className = enCatalogo ? 'sec' : '';
+  tabC.className = enCatalogo ? '' : 'sec';
+  if (enCatalogo) renderCatalogo();
+}
 
 async function cargarDolarBlue() {
   try {
     const cache = JSON.parse(localStorage.getItem('dolar_blue_cache') || 'null');
     if (cache && cache.valor > 0 && Date.now() - cache.ts < 3600000) {
       dolarBlue = cache.valor;
+      actualizarEstado();
       return dolarBlue;
     }
   } catch {}
@@ -88,111 +122,494 @@ async function cargarDolarBlue() {
     if (venta > 0) {
       dolarBlue = venta;
       try { localStorage.setItem('dolar_blue_cache', JSON.stringify({ valor: venta, ts: Date.now() })); } catch {}
+      actualizarEstado();
     }
   } catch {}
   return dolarBlue;
 }
-cargarDolarBlue();
+
+function actualizarEstado() {
+  estadoEl.textContent = `Catálogo local: ${Object.keys(catalogo).length} · Dólar blue ref: $ ${Math.round(dolarBlue).toLocaleString('es-AR')}`;
+}
+
+function cargarCatalogo() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    const limpio = {};
+    for (const [k, v] of Object.entries(raw || {})) {
+      const p = aProducto({ ...v, ean: v?.ean || k });
+      if (p) limpio[p.ean] = p;
+    }
+    return limpio;
+  } catch {
+    return {};
+  }
+}
+
+function guardarCatalogo() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(catalogo)); } catch {}
+  actualizarEstado();
+}
 
 function digitoVerificador(base) {
-    let suma = 0;
-    for (let i = 0; i < base.length; i++) {
-        const peso = i % 2 === 0 ? 3 : 1;
-        suma += Number(base[base.length - 1 - i]) * peso;
-    }
-    return (10 - (suma % 10)) % 10;
+  let suma = 0;
+  for (let i = 0; i < base.length; i++) {
+    const peso = i % 2 === 0 ? 3 : 1;
+    suma += Number(base[base.length - 1 - i]) * peso;
+  }
+  return (10 - (suma % 10)) % 10;
 }
 function verificadorOk(codigo) {
-    return digitoVerificador(codigo.slice(0, -1)) === Number(codigo.slice(-1));
+  return digitoVerificador(codigo.slice(0, -1)) === Number(codigo.slice(-1));
 }
 function normalizarCodigo(entrada) {
-    const limpio = entrada.replace(/[\s-]/g, '');
-    if (!/^\d+$/.test(limpio)) return null;
-    if (limpio.length === 12) return '0' + limpio;
-    if (limpio.length === 13 || limpio.length === 8) return limpio;
-    return null;
+  const limpio = String(entrada || '').replace(/[\s-]/g, '');
+  if (!/^\d+$/.test(limpio)) return null;
+  if (limpio.length === 12) return '0' + limpio;
+  if (limpio.length === 13 || limpio.length === 8) return limpio;
+  return null;
 }
 function expandirUpcE(codigo) {
-    if (!/^\d{6,8}$/.test(codigo)) return null;
-    const sistema = codigo.length === 6 ? '0' : codigo[0];
-    const d = codigo.length === 6 ? codigo : codigo.slice(1, 7);
-    const ultimo = d[5];
-    let cuerpo;
-    if ('012'.includes(ultimo)) cuerpo = d.slice(0, 2) + ultimo + '0000' + d.slice(2, 5);
-    else if (ultimo === '3') cuerpo = d.slice(0, 3) + '00000' + d.slice(3, 5);
-    else if (ultimo === '4') cuerpo = d.slice(0, 4) + '00000' + d[4];
-    else cuerpo = d.slice(0, 5) + '0000' + ultimo;
-    const base = sistema + cuerpo;
-    return base + digitoVerificador(base);
+  if (!/^\d{6,8}$/.test(codigo)) return null;
+  const sistema = codigo.length === 6 ? '0' : codigo[0];
+  const d = codigo.length === 6 ? codigo : codigo.slice(1, 7);
+  const ultimo = d[5];
+  let cuerpo;
+  if ('012'.includes(ultimo)) cuerpo = d.slice(0, 2) + ultimo + '0000' + d.slice(2, 5);
+  else if (ultimo === '3') cuerpo = d.slice(0, 3) + '00000' + d.slice(3, 5);
+  else if (ultimo === '4') cuerpo = d.slice(0, 4) + '00000' + d[4];
+  else cuerpo = d.slice(0, 5) + '0000' + ultimo;
+  const base = sistema + cuerpo;
+  return base + digitoVerificador(base);
 }
 function leerEscaneo(data, tipo) {
-    const esUpcE = /upc_?e/i.test(tipo);
-    const crudo = esUpcE ? expandirUpcE(data) : data;
-    if (!crudo) return null;
-    const codigo = normalizarCodigo(crudo);
-    return codigo && verificadorOk(codigo) ? codigo : null;
+  const esUpcE = /upc_?e/i.test(tipo || '');
+  const crudo = esUpcE ? expandirUpcE(data) : data;
+  if (!crudo) return null;
+  const codigo = normalizarCodigo(crudo);
+  return codigo && verificadorOk(codigo) ? codigo : null;
 }
 function parsearNumero(v) {
-    if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
-    if (typeof v !== 'string') return null;
-    let t = v.replace(/[$%\s]/g, '');
-    if (!t) return null;
-    if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
-    else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
-    if (!/^\d+(\.\d+)?$/.test(t)) return null;
-    return Number(t);
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  let t = v.replace(/[$%\s]/g, '');
+  if (!t) return null;
+  if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
+  if (!/^\d+(\.\d+)?$/.test(t)) return null;
+  return Number(t);
 }
 function formatoPesos(n) {
-    if (n === null || n === undefined || Number.isNaN(n)) return '—';
-    const [entero] = Math.abs(n).toFixed(0).split('.');
-    const miles = entero.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
-    return `${n < 0 ? '-' : ''}$ ${miles}`;
+  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  const [entero] = Math.abs(n).toFixed(0).split('.');
+  const miles = entero.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${n < 0 ? '-' : ''}$ ${miles}`;
 }
 function formatoUsd(pesos) {
-    if (pesos === null || pesos === undefined || !dolarBlue) return '';
-    return 'US$ ' + Math.round(pesos / dolarBlue).toLocaleString('es-AR');
+  if (pesos === null || pesos === undefined || !dolarBlue) return '';
+  return 'US$ ' + Math.round(pesos / dolarBlue).toLocaleString('es-AR');
 }
 function calcularDescuento(p) {
-    const ref = p.precio_referencia;
-    let pct = p.descuento_pct;
-    let finalPrecio = p.precio_final ?? null;
+  const ref = p.precio_referencia;
+  let pct = p.descuento_pct;
+  let finalPrecio = p.precio_final ?? null;
 
-    if (finalPrecio !== null && ref !== null && ref > finalPrecio && (pct === null || pct === undefined)) {
-        pct = ((ref - finalPrecio) / ref) * 100;
-    }
-    if (finalPrecio === null && ref !== null && ref > 0 && pct !== null && pct > 0 && pct < 100) {
-        finalPrecio = ref * (1 - pct / 100);
-    }
-    const tieneDescuento = finalPrecio !== null && ref !== null && finalPrecio < ref;
-    return {
-        tieneDescuento,
-        precioReferencia: ref,
-        precioConDescuento: tieneDescuento ? finalPrecio : null,
-        porcentaje: tieneDescuento && pct > 0 ? pct : null,
-        precioBaseCuotas: tieneDescuento ? finalPrecio : ref,
-    };
+  if (finalPrecio !== null && ref !== null && ref > finalPrecio && (pct === null || pct === undefined)) {
+    pct = ((ref - finalPrecio) / ref) * 100;
+  }
+  if (finalPrecio === null && ref !== null && ref > 0 && pct !== null && pct > 0 && pct < 100) {
+    finalPrecio = ref * (1 - pct / 100);
+  }
+  const tieneDescuento = finalPrecio !== null && ref !== null && finalPrecio < ref;
+  return {
+    tieneDescuento,
+    precioReferencia: ref,
+    precioConDescuento: tieneDescuento ? finalPrecio : null,
+    porcentaje: tieneDescuento && pct > 0 ? pct : null,
+    precioBaseCuotas: tieneDescuento ? finalPrecio : ref,
+  };
 }
+
 const COLUMNAS = ['ean', 'marca', 'nombre', 'ml', 'url_busqueda', 'precio_referencia', 'costo', 'precio_venta', 'descuento_pct', 'precio_final', 'editado'];
+
 function aProducto(fila) {
-    const ean = normalizarCodigo(String(fila.ean ?? ''));
-    if (!ean) return null;
-    const texto = (v) => (v === null || v === undefined ? '' : String(v).trim());
-    const marcas = {};
-    if (String(fila.editado) === 'true') marcas.editado = true;
-    return {
-        ...marcas,
-        ean,
-        marca: texto(fila.marca),
-        nombre: texto(fila.nombre),
-        ml: parsearNumero(fila.ml),
-        url_busqueda: texto(fila.url_busqueda),
-        precio_referencia: parsearNumero(fila.precio_referencia),
-        costo: parsearNumero(fila.costo),
-        precio_venta: parsearNumero(fila.precio_venta),
-        descuento_pct: parsearNumero(fila.descuento_pct),
-        precio_final: parsearNumero(fila.precio_final),
-    };
+  const ean = normalizarCodigo(String(fila.ean ?? ''));
+  if (!ean) return null;
+  const texto = (v) => (v === null || v === undefined ? '' : String(v).trim());
+  const marcas = {};
+  if (String(fila.editado) === 'true' || fila.editado === true) marcas.editado = true;
+  return {
+    ...marcas,
+    ean,
+    marca: texto(fila.marca),
+    nombre: texto(fila.nombre),
+    ml: parsearNumero(fila.ml),
+    url_busqueda: texto(fila.url_busqueda),
+    precio_referencia: parsearNumero(fila.precio_referencia),
+    costo: parsearNumero(fila.costo),
+    precio_venta: parsearNumero(fila.precio_venta),
+    descuento_pct: parsearNumero(fila.descuento_pct),
+    precio_final: parsearNumero(fila.precio_final),
+  };
 }
+
 // Los productos editados a mano no se pisan con el catálogo del equipo: solo se completan huecos.
 function sumarEquipo(actual, equipo) {
-    const libres = [], salida = {
+  const libres = [];
+  const salida = { ...(actual || {}) };
+  for (const [ean, entrante] of Object.entries(equipo || {})) {
+    const p = aProducto({ ...entrante, ean });
+    if (!p) continue;
+    const prev = salida[ean];
+    if (!prev) {
+      salida[ean] = p;
+      libres.push(ean);
+      continue;
+    }
+    if (prev.editado) {
+      const combinado = { ...prev };
+      for (const campo of ['marca', 'nombre', 'ml', 'url_busqueda', 'precio_referencia', 'descuento_pct', 'precio_final']) {
+        const vacio = combinado[campo] === null || combinado[campo] === undefined || combinado[campo] === '';
+        if (vacio && p[campo] !== null && p[campo] !== undefined && p[campo] !== '') {
+          combinado[campo] = p[campo];
+        }
+      }
+      salida[ean] = combinado;
+    } else {
+      salida[ean] = { ...p, costo: prev.costo ?? p.costo, precio_venta: prev.precio_venta ?? p.precio_venta };
+    }
+  }
+  return { salida, libres };
+}
+
+function abrirResultado(ean) {
+  eanActual = ean;
+  const p = catalogo[ean];
+  if (!p) {
+    abrirFormulario(ean);
+    return;
+  }
+  const desc = calcularDescuento(p);
+  const ganancia = (p.precio_venta !== null && p.costo !== null) ? p.precio_venta - p.costo : null;
+  const margen = (ganancia !== null && p.precio_venta > 0) ? (ganancia / p.precio_venta) * 100 : null;
+  const baseCuotas = desc.precioBaseCuotas ?? p.precio_venta;
+  const usdVenta = formatoUsd(p.precio_venta);
+
+  vR.innerHTML = `
+    <div class="card">
+      <div>
+        <div class="s">${escapeHtml(p.marca || 'Sin marca')}${p.ml ? ` · ${escapeHtml(String(p.ml))} ml` : ''}</div>
+        <h1 style="margin-top:4px">${escapeHtml(p.nombre || 'Sin nombre')}</h1>
+        <div class="s" style="margin-top:4px">EAN: ${escapeHtml(p.ean)}</div>
+      </div>
+      <div class="dolar-banner"><span>Dólar blue referencia</span><b>$ ${Math.round(dolarBlue).toLocaleString('es-AR')}</b></div>
+      <div class="fila"><span>Precio de venta</span><b>${formatoPesos(p.precio_venta)}${usdVenta ? ` <span class="s">(${usdVenta})</span>` : ''}</b></div>
+      <div class="fila"><span>Costo</span><b>${formatoPesos(p.costo)}</b></div>
+      <div class="fila"><span>Ganancia</span><b class="${ganancia === null ? '' : ganancia >= 0 ? 'ok' : 'mal'}">${formatoPesos(ganancia)}</b></div>
+      <div class="fila"><span>Margen</span><b>${margen === null ? '—' : `${margen.toFixed(1)}%`}</b></div>
+      ${desc.tieneDescuento ? `
+        <div class="fila"><span>Referencia</span><b>${formatoPesos(desc.precioReferencia)}</b></div>
+        <div class="fila"><span>Con descuento (${Math.round(desc.porcentaje)}%)</span><b class="ok">${formatoPesos(desc.precioConDescuento)}</b></div>
+      ` : ''}
+      ${baseCuotas ? `
+        <div class="cuotas">
+          <div class="s">Cuotas estimadas (sin interés de referencia)</div>
+          <div class="fila"><span>3 cuotas</span><b>${formatoPesos(baseCuotas / 3)}</b></div>
+          <div class="fila"><span>6 cuotas</span><b>${formatoPesos(baseCuotas / 6)}</b></div>
+        </div>
+      ` : ''}
+      ${p.url_busqueda ? `<a class="btn sec" href="${escapeAttr(p.url_busqueda)}" target="_blank" rel="noopener">Abrir ficha</a>` : ''}
+      <button id="editarActual">Editar producto</button>
+      <button id="volverEscaner" class="sec">Escanear otro</button>
+    </div>
+  `;
+  $('editarActual').onclick = () => abrirFormulario(ean);
+  $('volverEscaner').onclick = () => { setMsg(''); mostrarVista('E'); };
+  mostrarVista('R');
+}
+
+function abrirFormulario(ean) {
+  eanActual = ean;
+  const p = catalogo[ean] || { ean };
+  $('fTitulo').textContent = catalogo[ean] ? 'Editar producto' : 'Nuevo producto';
+  $('fEan').textContent = `Código: ${ean}`;
+  $('marca').value = p.marca || '';
+  $('nombre').value = p.nombre || '';
+  $('ml').value = p.ml ?? '';
+  $('costo').value = p.costo ?? '';
+  $('precio_venta').value = p.precio_venta ?? '';
+  $('precio_referencia').value = p.precio_referencia ?? '';
+  $('descuento_pct').value = p.descuento_pct ?? '';
+  $('url_busqueda').value = p.url_busqueda || '';
+  $('borrar').hidden = !catalogo[ean];
+  $('fLinks').innerHTML = '';
+  mostrarVista('F');
+}
+
+function guardarFormulario() {
+  const nombre = $('nombre').value.trim();
+  if (!nombre) {
+    setMsg('Completá al menos el nombre del perfume.', 'mal');
+    $('nombre').focus();
+    return;
+  }
+  const prev = catalogo[eanActual] || {};
+  const producto = aProducto({
+    ...prev,
+    ean: eanActual,
+    marca: $('marca').value,
+    nombre,
+    ml: $('ml').value,
+    costo: $('costo').value,
+    precio_venta: $('precio_venta').value,
+    precio_referencia: $('precio_referencia').value,
+    descuento_pct: $('descuento_pct').value,
+    url_busqueda: $('url_busqueda').value,
+    editado: true,
+  });
+  if (!producto) return;
+  catalogo[eanActual] = producto;
+  guardarCatalogo();
+  setMsg('Producto guardado.', 'ok');
+  abrirResultado(eanActual);
+}
+
+function borrarProducto() {
+  if (!eanActual || !catalogo[eanActual]) return;
+  delete catalogo[eanActual];
+  guardarCatalogo();
+  setMsg('Producto borrado.', 'ok');
+  mostrarVista('E');
+}
+
+function buscarCodigo(raw) {
+  const limpio = String(raw || '').trim();
+  if (!limpio) {
+    setMsg('Ingresá o escaneá un código de barras.', 'mal');
+    return;
+  }
+  const codigo = normalizarCodigo(limpio) || (limpio.length <= 8 ? expandirUpcE(limpio) : null);
+  if (!codigo) {
+    setMsg('Código inválido. Revisá que tenga 8, 12 o 13 dígitos.', 'mal');
+    return;
+  }
+  setMsg('');
+  abrirResultado(codigo);
+}
+
+function renderCatalogo() {
+  const q = ($('q').value || '').trim().toLowerCase();
+  const items = Object.values(catalogo)
+    .filter((p) => !q || [p.ean, p.marca, p.nombre].some((v) => String(v || '').toLowerCase().includes(q)))
+    .sort((a, b) => `${a.marca} ${a.nombre}`.localeCompare(`${b.marca} ${b.nombre}`, 'es'));
+  $('total').textContent = `${items.length} de ${Object.keys(catalogo).length} productos`;
+  const lista = $('lista');
+  lista.innerHTML = items.length ? '' : '<div class="s" style="padding:12px 0">No hay productos para mostrar.</div>';
+  for (const p of items) {
+    const btn = document.createElement('button');
+    btn.className = 'card';
+    btn.innerHTML = `
+      <div class="fila"><b>${escapeHtml(p.nombre || 'Sin nombre')}</b><span>${formatoPesos(p.precio_venta)}</span></div>
+      <div class="s">${escapeHtml(p.marca || 'Sin marca')}${p.ml ? ` · ${escapeHtml(String(p.ml))} ml` : ''} · ${escapeHtml(p.ean)}</div>
+    `;
+    btn.onclick = () => abrirResultado(p.ean);
+    lista.appendChild(btn);
+  }
+}
+
+function detenerCamara() {
+  escaneando = false;
+  if (codeReader) {
+    try { codeReader.reset(); } catch {}
+    codeReader = null;
+  }
+  if (streamActual) {
+    streamActual.getTracks().forEach((t) => t.stop());
+    streamActual = null;
+  }
+  trackActual = null;
+  linternaActiva = false;
+  $('video').hidden = true;
+  $('luz').hidden = true;
+  $('camara').textContent = 'Encender cámara';
+}
+
+async function alternarCamara() {
+  if (escaneando) {
+    detenerCamara();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.ZXing) {
+    setMsg('La cámara no está disponible acá. Probá con "Sacar foto del código".', 'mal');
+    return;
+  }
+  try {
+    setMsg('Iniciando cámara…');
+    streamActual = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+    const video = $('video');
+    video.srcObject = streamActual;
+    video.hidden = false;
+    await video.play();
+
+    trackActual = streamActual.getVideoTracks()[0] || null;
+    const caps = trackActual?.getCapabilities?.();
+    $('luz').hidden = !caps?.torch;
+
+    codeReader = new ZXing.BrowserMultiFormatReader();
+    escaneando = true;
+    $('camara').textContent = 'Apagar cámara';
+    setMsg('Apuntá al código de barras…');
+
+    codeReader.decodeFromVideoElementContinuously(video, (res) => {
+      if (!escaneando || !res) return;
+      const tipo = res.getBarcodeFormat ? String(res.getBarcodeFormat()) : '';
+      const codigo = leerEscaneo(res.getText(), tipo);
+      if (codigo) {
+        detenerCamara();
+        $('manual').value = codigo;
+        abrirResultado(codigo);
+      }
+    });
+  } catch {
+    detenerCamara();
+    setMsg('No se pudo acceder a la cámara. Revisá permisos o usá "Sacar foto del código".', 'mal');
+  }
+}
+
+async function alternarLinterna() {
+  if (!trackActual?.applyConstraints) return;
+  try {
+    linternaActiva = !linternaActiva;
+    await trackActual.applyConstraints({ advanced: [{ torch: linternaActiva }] });
+  } catch {
+    setMsg('Linterna no soportada en este dispositivo.', 'mal');
+  }
+}
+
+async function leerFoto(file) {
+  if (!file || !window.ZXing) return;
+  try {
+    setMsg('Leyendo código de la foto…');
+    const url = URL.createObjectURL(file);
+    const reader = new ZXing.BrowserMultiFormatReader();
+    const res = await reader.decodeFromImageUrl(url);
+    URL.revokeObjectURL(url);
+    const tipo = res.getBarcodeFormat ? String(res.getBarcodeFormat()) : '';
+    const codigo = leerEscaneo(res.getText(), tipo) || normalizarCodigo(res.getText());
+    if (!codigo) {
+      setMsg('No se detectó un código válido en la foto.', 'mal');
+      return;
+    }
+    $('manual').value = codigo;
+    abrirResultado(codigo);
+  } catch {
+    setMsg('No pude leer el código en esa imagen. Probá con otro ángulo o cargalo a mano.', 'mal');
+  }
+}
+
+function descargarArchivo(nombre, contenido, mime) {
+  const blob = new Blob([contenido], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = nombre;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+}
+
+function exportarJson(sinCostos = false) {
+  const lista = Object.values(catalogo).map((p) => {
+    if (!sinCostos) return p;
+    const copia = { ...p };
+    delete copia.costo;
+    return copia;
+  });
+  descargarArchivo(
+    sinCostos ? 'catalogo-equipo.json' : 'catalogo-perfumes.json',
+    JSON.stringify(lista, null, 2),
+    'application/json'
+  );
+}
+
+function escaparCsv(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function exportarCsv() {
+  const filas = [COLUMNAS.join(',')];
+  for (const p of Object.values(catalogo)) {
+    filas.push(COLUMNAS.map((c) => escaparCsv(p[c])).join(','));
+  }
+  descargarArchivo('catalogo-perfumes.csv', filas.join('\n'), 'text/csv;charset=utf-8');
+}
+
+function parsearCsv(texto) {
+  const lineas = texto.split(/\r?\n/).filter(Boolean);
+  if (lineas.length < 2) return [];
+  const sep = lineas[0].includes(';') ? ';' : ',';
+  const headers = lineas[0].split(sep).map((h) => h.trim().replace(/^"|"$/g, ''));
+  return lineas.slice(1).map((linea) => {
+    const celdas = linea.match(/("([^"]|"")*"|[^;,]+)/g) || [];
+    const obj = {};
+    headers.forEach((h, i) => {
+      obj[h] = (celdas[i] || '').trim().replace(/^"|"$/g, '').replace(/""/g, '"');
+    });
+    return obj;
+  });
+}
+
+async function importarArchivo(file) {
+  if (!file) return;
+  try {
+    const texto = await file.text();
+    let filas = [];
+    if (file.name.toLowerCase().endsWith('.json') || texto.trim().startsWith('[') || texto.trim().startsWith('{')) {
+      const parsed = JSON.parse(texto);
+      filas = Array.isArray(parsed) ? parsed : Object.values(parsed || {});
+    } else {
+      filas = parsearCsv(texto);
+    }
+    const entrante = {};
+    for (const f of filas) {
+      const p = aProducto(f);
+      if (p) entrante[p.ean] = p;
+    }
+    const { salida } = sumarEquipo(catalogo, entrante);
+    catalogo = salida;
+    guardarCatalogo();
+    renderCatalogo();
+    setMsg(`Importados ${Object.keys(entrante).length} productos.`, 'ok');
+  } catch {
+    setMsg('No se pudo importar el archivo. Revisá el formato CSV/JSON.', 'mal');
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+}
+function escapeAttr(s) {
+  return String(s).replace(/"/g, '&quot;');
+}
+
+tabE.onclick = () => mostrarVista('E');
+tabC.onclick = () => mostrarVista('C');
+$('camara').onclick = alternarCamara;
+$('luz').onclick = alternarLinterna;
+$('foto').onchange = (e) => { leerFoto(e.target.files?.[0]); e.target.value = ''; };
+$('buscar').onclick = () => buscarCodigo($('manual').value);
+$('manual').onkeydown = (e) => { if (e.key === 'Enter') buscarCodigo($('manual').value); };
+$('guardar').onclick = guardarFormulario;
+$('cancelar').onclick = () => (eanActual && catalogo[eanActual] ? abrirResultado(eanActual) : mostrarVista('E'));
+$('borrar').onclick = borrarProducto;
+$('q').oninput = renderCatalogo;
+$('imp').onchange = (e) => { importarArchivo(e.target.files?.[0]); e.target.value = ''; };
+$('expE').onclick = () => exportarJson(true);
+$('expC').onclick = exportarCsv;
+$('expJ').onclick = () => exportarJson(false);
+
+actualizarEstado();
+cargarDolarBlue();
+</script></body></html>
